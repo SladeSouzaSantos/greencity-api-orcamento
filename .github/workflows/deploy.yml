@@ -1,176 +1,103 @@
-name: Deploy Greencity API - Orçamento
-
+name: MiniMac release
 on:
   push:
-    branches: [ main, dev ]
-
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  # 🧪 JOB 1: TESTES AUTOMATIZADOS (MATRIX)
   tests:
-    name: PHP ${{ matrix.php }} Tests
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        php: ['8.4', '8.5']
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Setup PHP
-        uses: shivammathur/setup-php@v2
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
         with:
-          php-version: ${{ matrix.php }}
-          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite
+          php-version: '8.5'
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, sqlite, pdo_sqlite, gd, intl
           coverage: none
           tools: composer:v2
-
-      - name: Install Composer Dependencies
-        run: composer install --prefer-dist --no-interaction --no-progress --ignore-platform-reqs
-
-      - name: Copy environment file
-        run: cp .env.example .env
-
-      - name: Generate app key
-        run: php artisan key:generate
-
-      - name: Execute tests
-        run: php artisan test
-
-  # 🔍 JOB 2: VALIDAÇÃO (LINT)
-  lint:
-    name: Lint Code Base
+      - run: composer install --prefer-dist --no-interaction --no-progress
+      - run: cp .env.example .env
+      - run: php artisan key:generate
+      - run: php artisan test
+  smoke:
     needs: tests
     runs-on: ubuntu-latest
+    env:
+      DEPLOY_IMAGE: minimac-smoke:local
+      DEPLOY_ENV: dev
+      DEPLOY_HOST: orcamento-dev.greencity.net.br
+      NGINX_EDGE_NETWORK: minimac-ci-edge
+      LARAVEL_APP_ENV: testing
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Lint HTML, CSS and JS
-        uses: github/super-linter@v5
-        env:
-          VALIDATE_ALL_CODEBASE: false
-          DEFAULT_BRANCH: main
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VALIDATE_HTML: true
-          VALIDATE_CSS: true
-          VALIDATE_JAVASCRIPT_ES: true
-
-  # 🏗️ JOB 3: BUILD E PUSH
-  build:
-    name: Build and Push Image
-    needs: lint
+      - uses: actions/checkout@v4
+      - run: bash -n deploy/minimac-deploy.sh && bash -n deploy/smoke.sh
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v5
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: minimac-smoke:local
+      - name: Smoke through central Nginx
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cp deploy/env.stateless.example .env
+          sed -i '/^APP_KEY=/d' .env
+          printf 'APP_KEY=base64:%s\n' "$(openssl rand -base64 32)" >> .env
+          chmod 600 .env
+          cleanup() {
+            rc=$?
+            if (( rc != 0 )); then
+              docker compose -p minimac-ci -f compose.minimac.yml logs --tail 60 || true
+              docker logs minimac-ci-proxy || true
+            fi
+            docker rm -f minimac-ci-proxy >/dev/null 2>&1 || true
+            docker compose -p minimac-ci -f compose.minimac.yml down || true
+            docker network rm minimac-ci-edge >/dev/null 2>&1 || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          docker network create minimac-ci-edge
+          docker compose -p minimac-ci -f compose.minimac.yml up -d --wait --wait-timeout 180
+          docker run -d --name minimac-ci-proxy --network minimac-ci-edge -p 127.0.0.1:18080:80 -v "$PWD/deploy/nginx.development.conf:/etc/nginx/conf.d/default.conf:ro" nginx:stable-alpine
+          docker exec minimac-ci-proxy nginx -t
+          for attempt in {1..10}; do
+            if bash deploy/smoke.sh http://127.0.0.1:18080 "$DEPLOY_HOST"; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+  release:
+    needs: smoke
+    if: github.event_name != 'pull_request' && (github.ref_name == 'main' || github.ref_name == 'dev')
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and Push
+      - id: image
         uses: docker/build-push-action@v5
         with:
           context: .
-          platforms: linux/arm64
+          platforms: linux/amd64
           push: true
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           tags: |
-            ghcr.io/sladesouzasantos/greencity-api-orcamento:${{ github.ref == 'refs/heads/main' && 'latest' || 'dev' }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-
-  # 🚀 JOB 4: DEPLOY
-  deploy:
-    name: Deploy to Server
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v2
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-
-      # ENVIAR ARQUIVOS VIA SCP (IGUAL AOS OUTROS)
-      - name: Copy Stack Files
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          source: "docker-stack.yml,docker-stack-dev.yml"
-          target: "/tmp/greencity-deploy-${{ github.ref_name }}"
-
-      - name: Deploy to Server via SSH
-        uses: appleboy/ssh-action@v1.0.3
-        with:
-          host: ${{ secrets.SERVER_HOST }}
-          username: ${{ secrets.SERVER_USER }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
-          script: |
-            # 1. Definir variáveis
-            if [ "${{ github.ref_name }}" == "main" ]; then
-              DEST_DIR="/app/greencity-api-prod"
-              STACK_FILE="docker-stack.yml"
-              STACK_NAME="greencity-api-orcamento-prod"
-            else
-              DEST_DIR="/app/greencity-api-dev"
-              STACK_FILE="docker-stack-dev.yml"
-              STACK_NAME="greencity-api-orcamento-dev"
-            fi
-            
-            # 2. Preparar pasta
-            mkdir -p $DEST_DIR
-            
-            # 3. Mover arquivos do diretório temporário para o oficial
-            cp /tmp/greencity-deploy-${{ github.ref_name }}/* $DEST_DIR/
-            
-            # 4. Criar arquivo .env
-            echo "${{ secrets.LARAVEL_ENV }}" > $DEST_DIR/.env
-            echo "APP_KEY=${{ secrets.APP_KEY }}" >> $DEST_DIR/.env
-            
-            cd $DEST_DIR
-            
-            # 5. Login e Deploy
-            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
-            docker stack deploy -c $STACK_FILE $STACK_NAME --with-registry-auth --resolve-image always --prune
-
-  # ✅ JOB 5: VERIFICAÇÃO (HEALTH CHECK)
-  healthcheck:
-    name: Verify Deployment
-    needs: deploy
-    runs-on: ubuntu-latest
-    steps:
-      - name: Connect to Tailscale
-        uses: tailscale/github-action@v2
-        with:
-          authkey: ${{ secrets.TAILSCALE_AUTHKEY }}
-
-      - name: Wait and Check URL
+            ghcr.io/sladesouzasantos/greencity-api-orcamento:sha-${{ github.sha }}
+            ghcr.io/sladesouzasantos/greencity-api-orcamento:${{ github.ref_name == 'dev' && 'minimac-dev' || 'minimac-prod' }}
+      - name: Record immutable release
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+          REVISION: ${{ github.sha }}
         run: |
-          echo "⏳ Aguardando 60 segundos..."
-          sleep 60
-          
-          if [ "${{ github.ref }}" == "refs/heads/main" ]; then
-            PORT=8085
-          else
-            PORT=8086
-          fi
-          
-          echo "🌐 Testando acesso em http://100.71.249.12:$PORT"
-          curl --retry 10 --retry-delay 15 --retry-all-errors --connect-timeout 20 -Iv http://100.71.249.12:$PORT || exit 1
+          printf 'Image: ghcr.io/sladesouzasantos/greencity-api-orcamento@%s\nRevision: %s\n' "$DIGEST" "$REVISION" >> "$GITHUB_STEP_SUMMARY"
