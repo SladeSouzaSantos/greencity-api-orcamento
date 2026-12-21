@@ -1,0 +1,24 @@
+services:
+  orcamento-api:
+    image: ${DEPLOY_IMAGE:?set a release image}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      APP_ENV: ${LARAVEL_APP_ENV:?set application environment}
+      APP_DEBUG: "false"
+      APP_URL: "https://${DEPLOY_HOST:?set public hostname}"
+      LOG_CHANNEL: stderr
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/up') === false ? 1 : 0);"]
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 20s
+    networks:
+      edge:
+        aliases: ["orcamento-api-${DEPLOY_ENV:?set deployment environment}"]
+networks:
+  edge:
+    external: true
+    name: ${NGINX_EDGE_NETWORK:-nginx_default}

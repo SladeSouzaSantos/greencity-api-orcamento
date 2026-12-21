@@ -93,3 +93,7 @@ A API retorna um Stream de PDF profissional com tabelas de cronograma financeiro
 <br>
 <p align="center"> Desenvolvido por <strong>Pedro H. Alves de Souza Santos</strong> </p>
 <p align="center"> <em>Engenharia de Software & Energia Sustentável</em> </p>
+
+## Implantação MiniMac
+
+A nova implantação utiliza Docker Compose e Nginx centralizado, não o Swarm do Raspberry Pi descrito historicamente acima. Veja [o runbook MiniMac](deploy/README.md).
