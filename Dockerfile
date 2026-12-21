@@ -18,7 +18,7 @@ RUN docker-php-ext-configure gd --with-freetype --with-jpeg \
     && docker-php-ext-install gd pdo_mysql zip intl
 
 # Instalar Composer
-COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
 WORKDIR /var/www
 
@@ -26,10 +26,13 @@ WORKDIR /var/www
 COPY . .
 
 # Instalar dependências do Composer
-RUN composer install --no-dev --optimize-autoloader --ignore-platform-reqs
+RUN composer install --no-dev --optimize-autoloader --prefer-dist --no-interaction
 
 # Configurar Nginx (precisaremos do arquivo nginx.conf que te passei antes)
 COPY docker/nginx.conf /etc/nginx/http.d/default.conf
+
+# FPM is only reached from the bundled HTTP adapter, never over the edge network.
+RUN printf '[www]\nlisten = 127.0.0.1:9000\n' > /usr/local/etc/php-fpm.d/zz-minimac.conf
 
 # Permissões para o Laravel
 RUN chown -R www-data:www-data /var/www/storage /var/www/bootstrap/cache
